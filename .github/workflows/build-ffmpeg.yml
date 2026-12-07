@@ -101,6 +101,8 @@ jobs:
         if: matrix.target_kind == 'desktop' && matrix.os != 'windows'
         env:
           CC: ${{ matrix.cc }}
+          ANDROID_NDK_ROOT: ""
+          ANDROID_NDK_HOME: ""
         run: |
           python3 scripts/build-ffmpeg.py \
             --extra-configure-args="$EXTRA_ARGS" \
@@ -114,6 +116,8 @@ jobs:
         shell: msys2 {0}
         env:
           CC: ${{ matrix.cc }}
+          ANDROID_NDK_ROOT: ""
+          ANDROID_NDK_HOME: ""
         run: |
           python3 scripts/build-ffmpeg.py \
             --bash "$(cygpath -w "$(command -v bash)")" \

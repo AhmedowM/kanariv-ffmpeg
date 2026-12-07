@@ -1,4 +1,4 @@
-name: Build & Release Trimmed FFmpeg
+name: Release Trimmed FFmpeg
 
 on:
   workflow_dispatch:
@@ -7,10 +7,6 @@ on:
         description: "FFmpeg version to trim (e.g., 8.1.2)"
         required: true
         default: "8.1.2"
-      rebuild_counter:
-        description: "Rebuild counter for same version (e.g., 1, 2)"
-        required: true
-        default: "1"
   schedule:
     - cron: "0 6 1 * *"
 
@@ -44,7 +40,6 @@ jobs:
           - { os: linux, target_kind: wasm, runner: ubuntu-24.04, asset: wasm, file_tag: "", experimental: false }
     env:
       FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '8.1.2' }}
-      REBUILD: ${{ inputs.rebuild_counter || '1' }}
       ARTIFACT_NAME: "ffmpeg-trimmed-${{ inputs.ffmpeg_version || '8.1.2' }}-${{ matrix.asset }}.tar.gz"
       EXTRA_ARGS: ${{ matrix.extra_args }}
       FILE_TAG: ${{ matrix.file_tag }}
@@ -182,18 +177,15 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Create Release & Upload Assets
+    name: Publish Release
     needs: [build]
-    if: always() && (needs.build.result == 'success' || needs.build.result == 'failure')
     permissions:
       contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '8.1.2' }}
-      REBUILD: ${{ inputs.rebuild_counter || '1' }}
-      RELEASE_TAG: "ffmpeg-trimmed-${{ inputs.ffmpeg_version || '8.1.2' }}-${{ inputs.rebuild_counter || '1' }}"
-      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: "ffmpeg-trimmed-${{ inputs.ffmpeg_version || '8.1.2' }}"
     steps:
       - name: Checkout (for LICENSE)
         uses: actions/checkout@v4
@@ -210,20 +202,13 @@ jobs:
             -o "ffmpeg-${FFMPEG_VERSION}.tar.xz" \
             "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
 
-      - name: List release assets
-        run: ls -lh ./artifacts/ "ffmpeg-${FFMPEG_VERSION}.tar.xz" LICENSE
-
-      - name: Create or update GitHub Release
-        run: |
-          if ! gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" \
-              --repo "${{ github.repository }}" \
-              --title "Trimmed FFmpeg ${FFMPEG_VERSION} (rebuild ${REBUILD})" \
-              --notes "Decode-only LGPL-2.1 FFmpeg build using cmake/ffmpeg_trimmed_flags.txt. Corresponding upstream source tarball and LGPL-2.1 LICENSE are attached."
-          fi
-          gh release upload "$RELEASE_TAG" \
-            --repo "${{ github.repository }}" \
-            --clobber \
-            ./artifacts/ffmpeg-trimmed-*.tar.gz \
-            "ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "Trimmed FFmpeg ${{ env.FFMPEG_VERSION }}"
+          body: "Decode-only LGPL-2.1 FFmpeg build using cmake/ffmpeg_trimmed_flags.txt. Corresponding upstream source tarball and LGPL-2.1 LICENSE are attached."
+          files: |
+            artifacts/ffmpeg-trimmed-*.tar.gz
+            ffmpeg-${{ env.FFMPEG_VERSION }}.tar.xz
             LICENSE

@@ -1,0 +1,225 @@
+name: Build & Release Trimmed FFmpeg
+
+on:
+  workflow_dispatch:
+    inputs:
+      ffmpeg_version:
+        description: "FFmpeg version to trim (e.g., 8.1.2)"
+        required: true
+        default: "8.1.2"
+      rebuild_counter:
+        description: "Rebuild counter for same version (e.g., 1, 2)"
+        required: true
+        default: "1"
+  schedule:
+    - cron: "0 6 1 * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.asset }}${{ matrix.experimental && ' (experimental)' || '' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows, target_kind: desktop, runner: windows-latest, asset: windows-x86_64, file_tag: x86-64, experimental: false, cc: "clang" }
+          - { os: windows, target_kind: desktop, runner: windows-11-arm, asset: windows-arm64, file_tag: ARM64, experimental: true, cc: "clang" }
+          - { os: linux, target_kind: desktop, runner: ubuntu-24.04, asset: linux-x86_64, file_tag: x86-64, experimental: false }
+          - { os: linux, target_kind: desktop, runner: ubuntu-24.04-arm, asset: linux-arm64, file_tag: aarch64, experimental: false }
+          - { os: macos, target_kind: desktop, runner: macos-latest, asset: macos-arm64, file_tag: arm64, experimental: false }
+          - { os: macos, target_kind: desktop, runner: macos-latest, asset: macos-x86_64, file_tag: x86_64, experimental: true, cc: "clang --target=x86_64-apple-macosx", extra_args: "--arch=x86_64" }
+          - { os: linux, target_kind: android, runner: ubuntu-24.04, asset: android-arm64-v8a, abi: arm64-v8a, file_tag: aarch64, experimental: false }
+          - { os: linux, target_kind: android, runner: ubuntu-24.04, asset: android-armeabi-v7a, abi: armeabi-v7a, file_tag: ARM, experimental: false }
+          - { os: linux, target_kind: android, runner: ubuntu-24.04, asset: android-x86_64, abi: x86_64, file_tag: x86-64, experimental: false }
+          - { os: linux, target_kind: android, runner: ubuntu-24.04, asset: android-x86, abi: x86, file_tag: 80386, experimental: false }
+          - { os: linux, target_kind: wasm, runner: ubuntu-24.04, asset: wasm, file_tag: "", experimental: false }
+    env:
+      FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '8.1.2' }}
+      REBUILD: ${{ inputs.rebuild_counter || '1' }}
+      ARTIFACT_NAME: "ffmpeg-trimmed-${{ inputs.ffmpeg_version || '8.1.2' }}-${{ matrix.asset }}.tar.gz"
+      EXTRA_ARGS: ${{ matrix.extra_args }}
+      FILE_TAG: ${{ matrix.file_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (Windows)
+        if: matrix.os == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.asset == 'windows-arm64' && 'CLANGARM64' || 'UCRT64' }}
+          update: true
+          install: ${{ matrix.asset == 'windows-arm64' && 'mingw-w64-clang-aarch64-toolchain mingw-w64-clang-aarch64-zlib mingw-w64-clang-aarch64-python make pkgconf git file' || 'mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-binutils mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-python make pkgconf nasm git file' }}
+
+      - name: Setup Android NDK
+        if: matrix.target_kind == 'android'
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r30
+
+      - name: Setup Emscripten
+        if: matrix.target_kind == 'wasm'
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Install build deps (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make perl pkg-config zlib1g-dev file
+          if [ "${{ matrix.asset }}" = "linux-x86_64" ] || [ "${{ matrix.target_kind }}" = "android" ]; then
+            sudo apt-get install -y nasm
+          fi
+
+      - name: Install build deps (macOS)
+        if: matrix.os == 'macos'
+        run: |
+          brew update || echo "brew update failed, continuing with snapshot"
+          brew install nasm pkg-config zlib || brew upgrade nasm pkg-config zlib
+
+      - name: Validate flags parse
+        if: matrix.os != 'windows'
+        run: python3 scripts/build-ffmpeg.py --print-flags > /dev/null
+
+      - name: Validate flags parse (Windows)
+        if: matrix.os == 'windows'
+        shell: msys2 {0}
+        run: python3 scripts/build-ffmpeg.py --print-flags > /dev/null
+
+      - name: Build trimmed FFmpeg (Desktop Linux/macOS)
+        if: matrix.target_kind == 'desktop' && matrix.os != 'windows'
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          python3 scripts/build-ffmpeg.py \
+            --extra-configure-args="$EXTRA_ARGS" \
+            --prefix "$PWD/ffmpeg-trimmed" \
+            --ffmpeg-version "$FFMPEG_VERSION" \
+            --pack "$PWD/$ARTIFACT_NAME" \
+            --jobs "$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+
+      - name: Build trimmed FFmpeg (Windows)
+        if: matrix.target_kind == 'desktop' && matrix.os == 'windows'
+        shell: msys2 {0}
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          python3 scripts/build-ffmpeg.py \
+            --bash "$(cygpath -w "$(command -v bash)")" \
+            --prefix "$PWD/ffmpeg-trimmed" \
+            --ffmpeg-version "$FFMPEG_VERSION" \
+            --pack "$PWD/$ARTIFACT_NAME" \
+            --jobs "$(nproc)"
+
+      - name: Build trimmed FFmpeg (Android)
+        if: matrix.target_kind == 'android'
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          python3 scripts/build-ffmpeg.py \
+            --android-ndk "$ANDROID_NDK_HOME" \
+            --android-abi "${{ matrix.abi }}" \
+            --android-api 24 \
+            --prefix "$PWD/ffmpeg-trimmed" \
+            --ffmpeg-version "$FFMPEG_VERSION" \
+            --pack "$PWD/$ARTIFACT_NAME" \
+            --jobs "$(nproc)"
+
+      - name: Build trimmed FFmpeg (WASM)
+        if: matrix.target_kind == 'wasm'
+        run: |
+          python3 scripts/build-ffmpeg.py \
+            --emscripten \
+            --prefix "$PWD/ffmpeg-trimmed" \
+            --ffmpeg-version "$FFMPEG_VERSION" \
+            --pack "$PWD/$ARTIFACT_NAME" \
+            --jobs "$(nproc)"
+
+      - name: Assert output arch (Desktop/Android)
+        if: matrix.os != 'windows' && matrix.target_kind != 'wasm'
+        run: |
+          ls -lh ffmpeg-trimmed/lib/
+          file ffmpeg-trimmed/lib/* | tee arch.txt
+          grep -q "$FILE_TAG" arch.txt
+
+      - name: Assert output arch (Windows)
+        if: matrix.os == 'windows'
+        shell: msys2 {0}
+        run: |
+          ls -lh ffmpeg-trimmed/bin/
+          file ffmpeg-trimmed/bin/*.dll | tee arch.txt
+          grep -q "$FILE_TAG" arch.txt
+
+      - name: Assert output (WASM)
+        if: matrix.target_kind == 'wasm'
+        run: |
+          ls -lh ffmpeg-trimmed/lib/
+          test -s ffmpeg-trimmed/lib/libavcodec.a
+          test -s ffmpeg-trimmed/lib/libavformat.a
+          test -s ffmpeg-trimmed/lib/libavutil.a
+          test -s ffmpeg-trimmed/lib/libswresample.a
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-${{ matrix.asset }}
+          path: ${{ env.ARTIFACT_NAME }}
+          if-no-files-found: error
+
+  release:
+    name: Create Release & Upload Assets
+    needs: [build]
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'failure')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '8.1.2' }}
+      REBUILD: ${{ inputs.rebuild_counter || '1' }}
+      RELEASE_TAG: "ffmpeg-trimmed-${{ inputs.ffmpeg_version || '8.1.2' }}-${{ inputs.rebuild_counter || '1' }}"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout (for LICENSE)
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./artifacts
+          merge-multiple: true
+
+      - name: Fetch exact upstream FFmpeg source tarball (LGPL-2.1)
+        run: |
+          curl -fL --retry 3 \
+            -o "ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+            "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+
+      - name: List release assets
+        run: ls -lh ./artifacts/ "ffmpeg-${FFMPEG_VERSION}.tar.xz" LICENSE
+
+      - name: Create or update GitHub Release
+        run: |
+          if ! gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "${{ github.repository }}" \
+              --title "Trimmed FFmpeg ${FFMPEG_VERSION} (rebuild ${REBUILD})" \
+              --notes "Decode-only LGPL-2.1 FFmpeg build using cmake/ffmpeg_trimmed_flags.txt. Corresponding upstream source tarball and LGPL-2.1 LICENSE are attached."
+          fi
+          gh release upload "$RELEASE_TAG" \
+            --repo "${{ github.repository }}" \
+            --clobber \
+            ./artifacts/ffmpeg-trimmed-*.tar.gz \
+            "ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+            LICENSE
